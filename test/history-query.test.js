@@ -3,6 +3,9 @@ import test from 'node:test';
 import { Miniflare } from 'miniflare';
 
 import {
+  HISTORY_ALL_QUERY_COLUMNS
+} from '../src/utils/historyFields.js';
+import {
   buildSparseHistoryQuery,
   shouldUseSparseHistorySampling
 } from '../src/database/historySampling.js';
@@ -12,6 +15,12 @@ import {
 } from '../src/utils/settings.js';
 
 const TEST_SAMPLE_POINTS = DEFAULT_LONG_HISTORY_POINTS;
+
+test('HISTORY_ALL_QUERY_COLUMNS includes cumulative traffic counters', () => {
+  for (const col of ['net_rx', 'net_tx', 'net_rx_monthly', 'net_tx_monthly']) {
+    assert.ok(HISTORY_ALL_QUERY_COLUMNS.includes(col), `missing ${col}`);
+  }
+});
 
 test('long-history point settings only accept supported values', () => {
   assert.equal(normalizeLongHistoryPoints(30), String(DEFAULT_LONG_HISTORY_POINTS));
