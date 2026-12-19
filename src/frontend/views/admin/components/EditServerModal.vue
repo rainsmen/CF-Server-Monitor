@@ -227,6 +227,29 @@
       </div>
       <div class="form-row">
         <div class="form-group flex-1">
+          <label class="form-label">
+            {{ settings.custom_ct_name || trans.customCt }} {{ trans.routeLabel }}
+            <HelpTooltip :text="trans.routeLabelTip" />
+          </label>
+          <input type="text" name="edit_route_ct" autocomplete="off" maxlength="32" v-model.trim="editForm.route_ct" class="form-input" placeholder="CN2 GIA / 163">
+        </div>
+        <div class="form-group flex-1">
+          <label class="form-label">
+            {{ settings.custom_cu_name || trans.customCu }} {{ trans.routeLabel }}
+            <HelpTooltip :text="trans.routeLabelTip" />
+          </label>
+          <input type="text" name="edit_route_cu" autocomplete="off" maxlength="32" v-model.trim="editForm.route_cu" class="form-input" placeholder="9929 / 4837">
+        </div>
+        <div class="form-group flex-1">
+          <label class="form-label">
+            {{ settings.custom_cm_name || trans.customCm }} {{ trans.routeLabel }}
+            <HelpTooltip :text="trans.routeLabelTip" />
+          </label>
+          <input type="text" name="edit_route_cm" autocomplete="off" maxlength="32" v-model.trim="editForm.route_cm" class="form-input" placeholder="CMIN2 / CMI">
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group flex-1">
           <div class="checkbox-item no-margin">
             <input type="checkbox" v-model="editForm.auto_renewal">
             <label>

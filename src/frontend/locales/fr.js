@@ -420,6 +420,8 @@ export default {
   customCt: 'Télécom',
   customCu: 'Unicom',
   customCm: 'Mobile',
+  routeLabel: 'Route',
+  routeLabelTip: 'Optionnel (ex. CN2 GIA, 9929, CMIN2, 4837). Affiché en badge sur les thèmes compatibles ; laisser vide pour masquer.',
   jwtSecretTip: 'Le secret JWT sert à générer et vérifier les jetons de connexion. Utilisez une chaîne aléatoire d’au moins 32 caractères.',
   jwtSecretMinLength: 'Le secret JWT doit contenir au moins 32 caractères',
   jwtSecretNoWhitespace: 'Le secret JWT ne doit pas contenir d’espaces',

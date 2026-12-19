@@ -420,6 +420,8 @@ export default {
   customCt: '電信',
   customCu: '聯通',
   customCm: '移動',
+  routeLabel: 'ルート',
+  routeLabelTip: '任意。CN2 GIA・9929・CMIN2・4837 などを入力すると対応テーマでバッジ表示されます（空欄で非表示）。',
   jwtSecretTip: 'JWT シークレットはログイントークンの生成と検証に使用されます。32 文字以上のランダムな文字列を使用してください。',
   jwtSecretMinLength: 'JWT Secret は 32 文字以上である必要があります',
   jwtSecretNoWhitespace: 'JWT Secret に空白を含めないでください',

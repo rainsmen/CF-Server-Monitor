@@ -420,6 +420,8 @@ export default {
   customCt: '電信',
   customCu: '聯通',
   customCm: '移動',
+  routeLabel: '回程線路',
+  routeLabelTip: '選填，如 CN2 GIA、9929、CMIN2、4837 等，將在支援線路徽章的主題中顯示；留空不顯示。',
   jwtSecretTip: 'JWT 金鑰用於產生和驗證登入 token。請使用至少 32 個字元的隨機字串。',
   jwtSecretMinLength: 'JWT Secret 至少需要 32 個字元',
   jwtSecretNoWhitespace: 'JWT Secret 不應包含空格',

@@ -420,6 +420,8 @@ export default {
   customCt: 'Telecom',
   customCu: 'Union Telecom',
   customCm: 'Mobile Telecom',
+  routeLabel: 'Rute',
+  routeLabelTip: 'Opsional (mis. CN2 GIA, 9929, CMIN2, 4837). Ditampilkan sebagai lencana pada tema yang mendukung; kosongkan untuk menyembunyikan.',
   jwtSecretTip: 'Rahasia JWT dipakai untuk membuat dan memverifikasi token login. Gunakan string acak minimal 32 karakter.',
   jwtSecretMinLength: 'JWT Secret harus minimal 32 karakter',
   jwtSecretNoWhitespace: 'JWT Secret tidak boleh mengandung spasi',

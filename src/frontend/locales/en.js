@@ -420,6 +420,8 @@ export default {
   customCt: 'Telecom',
   customCu: 'Union Telecom',
   customCm: 'Mobile Telecom',
+  routeLabel: 'Route',
+  routeLabelTip: 'Optional return route label (e.g. CN2 GIA, 9929, CMIN2, 4837) shown as a badge on themes that support route badges; leave blank to hide.',
   jwtSecretTip: 'JWT secret is used to generate and verify login tokens. Use a random string of at least 32 characters.',
   jwtSecretMinLength: 'JWT Secret must be at least 32 characters long',
   jwtSecretNoWhitespace: 'JWT Secret should not contain whitespace',

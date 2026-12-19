@@ -420,6 +420,8 @@ export default {
   customCt: '电信',
   customCu: '联通',
   customCm: '移动',
+  routeLabel: '回程线路',
+  routeLabelTip: '可选，填写如 CN2 GIA、9929、CMIN2、4837 等，将在支持线路徽标的主题中显示；留空不显示。',
   jwtSecretTip: 'JWT密钥用于生成和验证登录token。使用至少32个字符的随机字符串。',
   jwtSecretMinLength: 'JWT Secret至少需要32个字符',
   jwtSecretNoWhitespace: 'JWT Secret不应包含空格',
