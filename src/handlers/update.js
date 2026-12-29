@@ -68,10 +68,11 @@ const AGENT_WSS_REASON_HEADER = 'X-Agent-Wss-Reason';
 const AGENT_WSS_SCHEDULE_INACTIVE = 'wss_schedule_inactive';
 const AGENT_WSS_SCHEDULE_DISABLED = 'wss_disabled';
 let batchQueue = new Map();
-let flushingPromise = null;
+let scheduledFlushPromise = null;
 let flushTimer = null;
 let flushDueAt = 0;
-let resolveFlushingPromise = null;
+let resolveScheduledFlush = null;
+let flushChain = Promise.resolve();
 let frontendSubscriberSnapshot = { checkedAt: 0, count: 0 };
 
 function normalizeTimestamp(value, fallback = Date.now()) {
@@ -511,7 +512,7 @@ async function _flushBatch(env) {
 
     const id = env.METRICS_BROADCASTER.idFromName('global');
     const stub = env.METRICS_BROADCASTER.get(id);
-    await stub.fetch('http://internal/batch-push', {
+    const response = await stub.fetch('http://internal/batch-push', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -520,51 +521,55 @@ async function _flushBatch(env) {
         latestReportOnly: intent.latestReportOnly === true
       })
     });
+    if (response && !response.ok) {
+      console.warn('[broadcast] batch push returned non-ok status:', response.status);
+    }
   } catch (e) {
     console.warn('[broadcast] batch push failed:', e.message || e);
   }
 }
 
+function _triggerScheduledFlush(env) {
+  const currentResolve = resolveScheduledFlush;
+  scheduledFlushPromise = null;
+  flushTimer = null;
+  flushDueAt = 0;
+  resolveScheduledFlush = null;
+  flushChain = flushChain
+    .then(() => _flushBatch(env))
+    .catch(e => {
+      console.warn('[broadcast] batch flush chain error:', e?.message || e);
+    })
+    .finally(() => {
+      if (batchQueue.size > 0 && !scheduledFlushPromise) {
+        _ensureBatchFlush(env);
+      }
+      if (currentResolve) currentResolve();
+    });
+}
+
 function _ensureBatchFlush(env) {
   const now = Date.now();
-  if (flushingPromise) {
+  if (scheduledFlushPromise) {
     if (
       hasRecentFrontendRealtimeActivity(now) &&
       flushDueAt > now + UPDATE_REALTIME_BATCH_WINDOW_MS
     ) {
       if (flushTimer) clearTimeout(flushTimer);
       flushDueAt = now + UPDATE_REALTIME_BATCH_WINDOW_MS;
-      flushTimer = setTimeout(() => {
-        const resolve = resolveFlushingPromise;
-        flushTimer = null;
-        flushDueAt = 0;
-        resolveFlushingPromise = null;
-        _flushBatch(env).finally(() => {
-          flushingPromise = null;
-          if (resolve) resolve();
-        });
-      }, UPDATE_REALTIME_BATCH_WINDOW_MS);
+      flushTimer = setTimeout(() => _triggerScheduledFlush(env), UPDATE_REALTIME_BATCH_WINDOW_MS);
     }
-    return flushingPromise;
+    return scheduledFlushPromise;
   }
 
-  flushingPromise = getBatchFlushDelayMs(env, now).then(delayMs => new Promise(resolve => {
-    resolveFlushingPromise = resolve;
+  scheduledFlushPromise = getBatchFlushDelayMs(env, now).then(delayMs => new Promise(resolve => {
+    resolveScheduledFlush = resolve;
     const normalizedDelayMs = Math.max(0, Number(delayMs) || UPDATE_REALTIME_BATCH_WINDOW_MS);
     flushDueAt = Date.now() + normalizedDelayMs;
-    flushTimer = setTimeout(() => {
-      const currentResolve = resolveFlushingPromise;
-      flushTimer = null;
-      flushDueAt = 0;
-      resolveFlushingPromise = null;
-      _flushBatch(env).finally(() => {
-        flushingPromise = null;
-        if (currentResolve) currentResolve();
-      });
-    }, normalizedDelayMs);
+    flushTimer = setTimeout(() => _triggerScheduledFlush(env), normalizedDelayMs);
   }));
 
-  return flushingPromise;
+  return scheduledFlushPromise;
 }
 
 // 自动建号的结果通过响应头回传，因此需要包一层统一补头，
@@ -748,15 +753,20 @@ async function handleUpdateCore(request, env, ctx, discovery, authState = null) 
     // 探针没探到公网 IP（ip_v4/ip_v6 均为空或 "0"）时，用本次连接的来源 IP 补位，
     // 按地址族写入对应字段；只作用于落库的指标，广播 payload 本就不含 ip 字段。
     const historyMetrics = applyRequestIpFallback(getHistoryMetrics(data, samples, latestSample), request);
-    await saveMetricsHistory(
-      env.DB,
-      id,
-      historyPartitionId,
-      historyMetrics,
-      regionCode,
-      latestSample.ts,
-      agentVersion
-    );
+    try {
+      await saveMetricsHistory(
+        env.DB,
+        id,
+        historyPartitionId,
+        historyMetrics,
+        regionCode,
+        latestSample.ts,
+        agentVersion
+      );
+    } catch (persistError) {
+      console.error('[update] Failed to persist metrics history:', persistError?.message || persistError);
+      return createErrorResponse('Failed to persist metrics history', 503);
+    }
 
     const broadcastSamples = toBroadcastSamples(id, samples, regionCode, agentVersion, latestMetrics);
     cacheLatestReportUpdate(id, broadcastSamples, Date.now());

@@ -1354,9 +1354,47 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
       }
 
       const existingServers = hasServers
-        ? await env.DB.prepare('SELECT id FROM servers').all()
+        ? await env.DB.prepare('SELECT id, history_partition_id FROM servers').all()
         : { results: [] };
       const existingIds = new Set((existingServers.results || []).map(s => s.id));
+      const usedPartitions = new Set(
+        (existingServers.results || [])
+          .map(s => Number(s.history_partition_id))
+          .filter(pid => Number.isInteger(pid) && pid >= 1 && pid <= 900)
+      );
+
+      let historyTableNames = [];
+      if (hasServers) {
+        try {
+          const tableRows = await env.DB.prepare(
+            `SELECT name FROM sqlite_master WHERE type='table' AND name IN ('metrics_history', 'metrics_history_old')`
+          ).all();
+          historyTableNames = (tableRows?.results || [])
+            .map(row => row.name)
+            .filter(name => name === 'metrics_history' || name === 'metrics_history_old');
+        } catch (e) {
+          console.warn('[import_servers] 检查历史表失败:', e?.message || e);
+        }
+      }
+
+      // 通过每张表首尾各 1 条主键 seek 检测分区是否存在其他 server_id 的历史行，
+      // 避免全分区扫描（最多读取 2 行/表）。
+      const partitionHasForeignHistory = async (partitionId, serverId) => {
+        if (historyTableNames.length === 0) return false;
+        const startId = partitionId * 1_000_000_000_000;
+        const endId = (partitionId + 1) * 1_000_000_000_000 - 1;
+        for (const tableName of historyTableNames) {
+          const firstRow = await env.DB.prepare(
+            `SELECT server_id FROM ${tableName} WHERE id >= ? AND id <= ? ORDER BY id ASC LIMIT 1`
+          ).bind(startId, endId).first();
+          if (firstRow?.server_id && firstRow.server_id !== serverId) return true;
+          const lastRow = await env.DB.prepare(
+            `SELECT server_id FROM ${tableName} WHERE id >= ? AND id <= ? ORDER BY id DESC LIMIT 1`
+          ).bind(startId, endId).first();
+          if (lastRow?.server_id && lastRow.server_id !== serverId) return true;
+        }
+        return false;
+      };
 
       let imported = 0;
       let skipped = 0;
@@ -1393,10 +1431,38 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
           continue;
         }
 
+        let preferredPartitionId = Number(server.history_partition_id) || 0;
+        let importTimestamp = server.timestamp || Date.now();
+        if (historyTableNames.length > 0) {
+          const validPreferred = Number.isInteger(preferredPartitionId) && preferredPartitionId >= 1 && preferredPartitionId <= 900;
+          const preferredForeign = validPreferred && !usedPartitions.has(preferredPartitionId)
+            ? await partitionHasForeignHistory(preferredPartitionId, server.id)
+            : false;
+
+          if (validPreferred && !usedPartitions.has(preferredPartitionId) && !preferredForeign) {
+            usedPartitions.add(preferredPartitionId);
+          } else {
+            let cleanPartitionId = 0;
+            for (let candidate = 1; candidate <= 900; candidate++) {
+              if (usedPartitions.has(candidate)) continue;
+              if (await partitionHasForeignHistory(candidate, server.id)) continue;
+              cleanPartitionId = candidate;
+              break;
+            }
+            if (cleanPartitionId > 0) {
+              preferredPartitionId = cleanPartitionId;
+              usedPartitions.add(cleanPartitionId);
+            } else {
+              // 极端情况：900 个分区全部存在历史行，保留 SQL 回退分配并将起始时间钳制到当前时间
+              importTimestamp = Math.max(Number(server.timestamp) || 0, Date.now());
+            }
+          }
+        }
+
         pendingImports.push({
           serverId: server.id,
           bindValues: [
-            Number(server.history_partition_id) || 0,
+            preferredPartitionId,
             server.id,
             server.name || '',
             server.server_group || 'Default',
@@ -1432,7 +1498,7 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
             normalizeBooleanFlag(server.offline_notify_disabled),
             normalizeBooleanFlag(server.is_hidden),
             server.sort_order ?? 0,
-            server.timestamp || Date.now(),
+            importTimestamp,
             normalizePctOrNull(server.traffic_alert_percent)
           ]
         });

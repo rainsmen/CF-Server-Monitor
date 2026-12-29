@@ -7,6 +7,21 @@
       <div class="loading-text">$ {{ trans.loading }}</div>
     </div>
 
+    <div v-else-if="loadError" class="loading-state">
+      <div class="loading-text">[*] {{ loadError }}</div>
+      <div class="nav-bar" style="justify-content: center; gap: 12px; margin-top: 16px;">
+        <router-link to="/" class="back-btn">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="15 18 9 12 15 6"></polyline>
+          </svg>
+          {{ trans.back }}
+        </router-link>
+        <button type="button" class="time-btn active" @click="retryLoad">
+          {{ trans.retry }}
+        </button>
+      </div>
+    </div>
+
     <template v-else>
     
     <div class="nav-bar">
@@ -25,6 +40,10 @@
           @click="setTimeRange(option.hours)"
         >{{ option.label }}</button>
       </div>
+    </div>
+
+    <div v-if="historyLoaded && historyEmpty" class="loading-text" style="text-align: center; margin: 12px 0; color: var(--text-muted);">
+      [*] {{ trans.noData }}
     </div>
 
     <div class="host-card">
@@ -685,6 +704,8 @@ const pingChartRef = ref(null)
 const lossChartRef = ref(null)
 const loadChartRef = ref(null)
 const historyLoaded = ref(false)
+const historyEmpty = ref(false)
+const loadError = ref('')
 const hasDiskIoData = ref(false)
 
 const charts = {}
@@ -1363,9 +1384,41 @@ const clearDiskIoChart = (skipUpdate = false) => {
   if (!skipUpdate) chart.update('none')
 }
 
+const resetAverageStats = () => {
+  Object.values(avgPingRefs).forEach(r => { r.value = null })
+  Object.values(avgLossRefs).forEach(r => { r.value = null })
+}
+
+const clearAllHistoryCharts = () => {
+  Object.values(charts).forEach(chart => {
+    if (!chart?.data?.datasets) return
+    chart.data.datasets.forEach(dataset => {
+      dataset.data = []
+    })
+  })
+  hasDiskIoData.value = false
+  if (hasValidDiskIoPayload(server.value) && server.value.last_updated) {
+    appendDiskIoChart(server.value, new Date(server.value.last_updated).getTime())
+  }
+}
+
 const loadAllHistory = async (hours) => {
+  const requestId = ++historyRequestSeq
+  if (historyAbortController) {
+    historyAbortController.abort()
+  }
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  historyAbortController = controller
+
   try {
-    const allData = await fetchAllHistory(serverId, hours, apiIndex.value)
+    const allData = await fetchAllHistory(
+      serverId,
+      hours,
+      apiIndex.value,
+      controller ? { signal: controller.signal } : {}
+    )
+    if (isUnmounted || requestId !== historyRequestSeq) return
+
     lastReportChartUpdateTime = 0
     lossHistoryFields.value = Object.fromEntries(PING_FIELD_DEFS.map(item => [
       item.lossField,
@@ -1373,6 +1426,7 @@ const loadAllHistory = async (hours) => {
     ]))
 
     if (allData.length > 0) {
+      historyEmpty.value = false
       lastReportChartUpdateTime = allData.reduce((latest, row) => {
         const rowTime = new Date(row.timestamp).getTime()
         return Number.isFinite(rowTime) ? Math.max(latest, rowTime) : latest
@@ -1449,6 +1503,11 @@ const loadAllHistory = async (hours) => {
       avgLossNode3.value = avg(allData, 'loss_node_3', false)
       avgLossNode4.value = avg(allData, 'loss_node_4', false)
       syncProbeChartVisibility(true)
+    } else {
+      historyEmpty.value = true
+      clearAllHistoryCharts()
+      resetAverageStats()
+      syncProbeChartVisibility(true)
     }
 
     // 所有 dataset 填充完成后由 updateAllChartTimeUnits 统一每图更新一次
@@ -1456,14 +1515,18 @@ const loadAllHistory = async (hours) => {
     historyLoaded.value = true
 
     await nextTick()
+    if (isUnmounted || requestId !== historyRequestSeq) return
 
     requestAnimationFrame(() => {
+      if (isUnmounted || requestId !== historyRequestSeq) return
       Object.values(charts).forEach(chart => {
         chart.resize()
         chart.update('none')
       })
     })
   } catch (e) {
+    if (isUnmounted || requestId !== historyRequestSeq || e?.aborted) return
+
     if (e && e.status === 401) {
       showLoginModal.value = true
       currentHours.value = REALTIME_HISTORY_HOURS
@@ -1480,6 +1543,10 @@ const loadAllHistory = async (hours) => {
     }
     historyLoaded.value = true
     console.error('[ERROR] Load history failed:', e)
+  } finally {
+    if (historyAbortController === controller) {
+      historyAbortController = null
+    }
   }
 }
 
@@ -1752,17 +1819,23 @@ const shouldMergeIncomingField = (key, mergeMode) => {
 }
 
 const fetchCurrentStatus = async (incomingData, options = {}) => {
+  const {
+    mergeMode = 'all',
+    chartMode = 'all',
+    throwOnError = false,
+    signal = null
+  } = options
   try {
-    const {
-      mergeMode = 'all',
-      chartMode = 'all'
-    } = options
     let data = incomingData
     if (!data) {
-      data = await fetchServerDetail(serverId, apiIndex.value)
-      if (!data) return
+      data = await fetchServerDetail(
+        serverId,
+        apiIndex.value,
+        { throwOnError, ...(signal ? { signal } : {}) }
+      )
+      if (!data) return null
     }
-    if (!data) return
+    if (isUnmounted) return null
 
     if (incomingData) {
       const newServer = { ...server.value }
@@ -1780,6 +1853,7 @@ const fetchCurrentStatus = async (incomingData, options = {}) => {
     } else {
       config.value = data.sysConfig || null
       server.value = data
+      loadError.value = ''
       markDiskIoDataAvailable(data)
       loading.value = false
     }
@@ -1796,6 +1870,7 @@ const fetchCurrentStatus = async (incomingData, options = {}) => {
     }
     return data
   } catch (e) {
+    if (throwOnError) throw e
     console.error('[ERROR] Update status failed:', e)
     return null
   }
@@ -1821,16 +1896,32 @@ const goToLogin = () => {
 
 let liveSocket = null
 let liveConnectionClosedByUser = false
+let isUnmounted = false
+let initChartsTimer = null
+let detailAbortController = null
+let historyAbortController = null
+let historyRequestSeq = 0
+
+const clearInitChartsTimer = () => {
+  if (initChartsTimer) {
+    clearTimeout(initChartsTimer)
+    initChartsTimer = null
+  }
+}
 
 const initChartsOnMount = async () => {
-  if (isInitializingCharts || chartsReady.value) return
+  if (isUnmounted || loading.value || loadError.value || isInitializingCharts || chartsReady.value) return
   isInitializingCharts = true
 
   await nextTick()
-  
+  if (isUnmounted || loading.value || loadError.value) {
+    isInitializingCharts = false
+    return
+  }
+
   const allRefsReady = cpuChartRef.value && gpuChartRef.value && gpuMemChartRef.value && gpuClockChartRef.value && gpuPowerChartRef.value && ramChartRef.value && diskChartRef.value && diskIoChartRef.value &&
     netChartRef.value && procChartRef.value && connChartRef.value && pingChartRef.value && lossChartRef.value && loadChartRef.value
-  
+
   if (allRefsReady) {
     try {
       initCharts()
@@ -1840,7 +1931,11 @@ const initChartsOnMount = async () => {
     }
   } else {
     isInitializingCharts = false
-    setTimeout(initChartsOnMount, 30)
+    clearInitChartsTimer()
+    initChartsTimer = setTimeout(() => {
+      initChartsTimer = null
+      initChartsOnMount()
+    }, 30)
   }
 }
 
@@ -1902,13 +1997,49 @@ const loadThemeOptionsFromConfig = async () => {
 }
 
 const init = async () => {
-  const [initialData] = await Promise.all([
-    fetchCurrentStatus(),
-    loadThemeOptionsFromConfig()
-  ])
+  if (detailAbortController) {
+    detailAbortController.abort()
+  }
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  detailAbortController = controller
+  loadError.value = ''
+  loading.value = true
+
+  let initialData = null
+  try {
+    const [detailResult] = await Promise.all([
+      fetchCurrentStatus(undefined, {
+        throwOnError: true,
+        ...(controller ? { signal: controller.signal } : {})
+      }),
+      loadThemeOptionsFromConfig()
+    ])
+    initialData = detailResult
+  } catch (e) {
+    if (isUnmounted || e?.aborted) return
+    loadError.value = e?.status === 404
+      ? trans.value.serverNotFound
+      : trans.value.serverLoadFailed
+    loading.value = false
+    return
+  } finally {
+    if (detailAbortController === controller) {
+      detailAbortController = null
+    }
+  }
+
+  if (isUnmounted) return
+  if (!initialData) {
+    loadError.value = trans.value.serverNotFound
+    loading.value = false
+    return
+  }
+
   await initChartsOnMount()
+  if (isUnmounted) return
 
   await loadAllHistory(currentHours.value)
+  if (isUnmounted) return
   replayLatestReportUpdates(initialData)
 
   liveSocket = createLiveSocket(String(serverId), {
@@ -1924,17 +2055,33 @@ const init = async () => {
   document.addEventListener('visibilitychange', handleVisibility)
 }
 
+const retryLoad = () => {
+  if (isUnmounted) return
+  init()
+}
+
 watch([cpuChartRef, gpuChartRef, gpuMemChartRef, gpuClockChartRef, gpuPowerChartRef, ramChartRef, diskChartRef, diskIoChartRef, netChartRef, procChartRef, connChartRef, pingChartRef, lossChartRef, loadChartRef], () => {
-  if (!chartsReady.value) {
+  if (!chartsReady.value && !loading.value && !loadError.value) {
     initChartsOnMount()
   }
 })
 
 onMounted(() => {
+  isUnmounted = false
   init()
 })
 
 onUnmounted(() => {
+  isUnmounted = true
+  clearInitChartsTimer()
+  if (detailAbortController) {
+    detailAbortController.abort()
+    detailAbortController = null
+  }
+  if (historyAbortController) {
+    historyAbortController.abort()
+    historyAbortController = null
+  }
   document.removeEventListener('visibilitychange', handleVisibility)
   if (liveSocket) liveSocket.close()
   clearLatestReportReplayTimers()

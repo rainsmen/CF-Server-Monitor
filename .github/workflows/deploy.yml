@@ -42,7 +42,10 @@ jobs:
           node-version: '22'
 
       - name: 📦 Install dependencies
-        run: npm install
+        run: npm ci
+
+      - name: 🧪 Run tests
+        run: npm run test:all
 
       - name: 🏗️ Build frontend assets
         run: npm run build:frontend
@@ -56,8 +59,8 @@ jobs:
           compatibility_flags = ["nodejs_compat"]
 
           # 定时任务配置（UTC）
-          # - 每分钟：执行离线节点检测
-          # - 每小时：合并执行其他定时任务（每月1号数据清理、每月8号清理旧表、每天12点服务器到期检测）
+          # - 每分钟：执行离线节点检测与资源告警检测（每周日 00:00-00:04 UTC 跳过）
+          # - 每小时：合并执行其他定时任务（每周日 00:00 UTC 轮转历史表、每天 12:00 UTC 服务器到期检测）
           [triggers]
           crons = ["*/1 * * * *", "0 * * * *"]
 

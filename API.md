@@ -2044,7 +2044,7 @@ Worker 同时注册了 cron 触发器（`scheduled` handler），可在 `wrangle
 | <br />        | 每周日 0 点：表轮换    | `weeklyCleanup`（删除旧表、重命名 metrics\_history → metrics\_history\_old、创建新表） |
 | <br />        | 每小时按通知时区/到期提醒时间判断是否执行到期检测 | `checkExpiringServers` |
 
-每周日 00:00–00:04 UTC 的表轮换窗口内，分钟任务会跳过离线节点检测。
+每周日 00:00–00:04 UTC（北京时间 08:00–08:04）的表轮换窗口内，分钟任务会同时跳过离线节点检测和资源负载告警检测。历史物理表保留当周（`metrics_history`）与上周（`metrics_history_old`）两张表，接口历史查询上限仍为 7 天（168 小时）。
 
 DEBUG 模式（`env.DEBUG=1`）下额外提供：
 

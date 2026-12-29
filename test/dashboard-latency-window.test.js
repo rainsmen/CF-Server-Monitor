@@ -22,6 +22,7 @@ async function createHistoryTable(db) {
   await db.prepare(`
     CREATE TABLE metrics_history (
       id INTEGER PRIMARY KEY,
+      server_id TEXT NOT NULL,
       timestamp INTEGER,
       ping_ct INTEGER,
       ping_cu INTEGER,
@@ -43,8 +44,8 @@ async function createHistoryTable(db) {
   `).run();
 }
 
-function latencyRow(partitionId, timestamp, value) {
-  return `(${buildHistoryId(partitionId, timestamp)}, ${timestamp}, ${value}, ${value + 1}, ${value + 2}, ${value + 3}, ${value % 10}, ${(value + 1) % 10}, ${(value + 2) % 10}, ${(value + 3) % 10})`;
+function latencyRow(partitionId, timestamp, value, serverId = 'server-1') {
+  return `(${buildHistoryId(partitionId, timestamp)}, '${serverId}', ${timestamp}, ${value}, ${value + 1}, ${value + 2}, ${value + 3}, ${value % 10}, ${(value + 1) % 10}, ${(value + 2) % 10}, ${(value + 3) % 10})`;
 }
 
 test('dashboard latency history samples two hours from D1 into at most 20 real points', async () => {
@@ -63,7 +64,7 @@ test('dashboard latency history samples two hours from D1 into at most 20 real p
 
     await db.prepare(`
       INSERT INTO metrics_history (
-        id, timestamp,
+        id, server_id, timestamp,
         ping_ct, ping_cu, ping_cm, ping_bd,
         loss_ct, loss_cu, loss_cm, loss_bd
       )
@@ -111,14 +112,14 @@ test('dashboard latency history preserves empty buckets inside the window', asyn
 
     await db.prepare(`
       INSERT INTO metrics_history (
-        id, timestamp,
+        id, server_id, timestamp,
         ping_ct, ping_cu, ping_cm, ping_bd,
         loss_ct, loss_cu, loss_cm, loss_bd
       )
       VALUES
-        ${latencyRow(partitionId, slotTimestamp(0), 20)},
-        ${latencyRow(partitionId, slotTimestamp(5), 50)},
-        ${latencyRow(partitionId, slotTimestamp(19), 90)}
+        ${latencyRow(partitionId, slotTimestamp(0), 20, 'server-gap')},
+        ${latencyRow(partitionId, slotTimestamp(5), 50, 'server-gap')},
+        ${latencyRow(partitionId, slotTimestamp(19), 90, 'server-gap')}
     `).run();
 
     const history = await getDashboardLatencyHistory(db, [{
@@ -156,11 +157,11 @@ test('dashboard latency history cache is reused for five minutes per server', as
     const start = Date.UTC(2026, 6, 29, 1, 0, 0);
     await db.prepare(`
       INSERT INTO metrics_history (
-        id, timestamp,
+        id, server_id, timestamp,
         ping_ct, ping_cu, ping_cm, ping_bd,
         loss_ct, loss_cu, loss_cm, loss_bd
       )
-      VALUES ${latencyRow(partitionId, start, 30)}
+      VALUES ${latencyRow(partitionId, start, 30, 'server-cache')}
     `).run();
 
     const server = {
@@ -175,11 +176,11 @@ test('dashboard latency history cache is reused for five minutes per server', as
 
     await db.prepare(`
       INSERT INTO metrics_history (
-        id, timestamp,
+        id, server_id, timestamp,
         ping_ct, ping_cu, ping_cm, ping_bd,
         loss_ct, loss_cu, loss_cm, loss_bd
       )
-      VALUES ${latencyRow(partitionId, start + 60_000, 90)}
+      VALUES ${latencyRow(partitionId, start + 60_000, 90, 'server-cache')}
     `).run();
 
     const cached = await getDashboardLatencyHistory(db, [server], {
@@ -212,12 +213,12 @@ test('dashboard latency history batches more than 20 servers and preserves per-s
         history_partition_id: index,
         timestamp: start
       });
-      rows.push(latencyRow(index, start, 10 + index));
+      rows.push(latencyRow(index, start, 10 + index, `batch-server-${index}`));
     }
 
     await db.prepare(`
       INSERT INTO metrics_history (
-        id, timestamp,
+        id, server_id, timestamp,
         ping_ct, ping_cu, ping_cm, ping_bd,
         loss_ct, loss_cu, loss_cm, loss_bd
       )
@@ -260,11 +261,11 @@ test('dashboard latency history falls back to per-server queries when batch fail
     const start = Date.UTC(2026, 6, 29, 3, 0, 0);
     await db.prepare(`
       INSERT INTO metrics_history (
-        id, timestamp,
+        id, server_id, timestamp,
         ping_ct, ping_cu, ping_cm, ping_bd,
         loss_ct, loss_cu, loss_cm, loss_bd
       )
-      VALUES ${latencyRow(1, start, 42)}
+      VALUES ${latencyRow(1, start, 42, 'fallback-server-1')}
     `).run();
 
     let batchThrew = false;
@@ -303,11 +304,11 @@ test('dashboard latency history isolates a malformed batch entry to its own serv
     const start = Date.UTC(2026, 6, 29, 4, 0, 0);
     await db.prepare(`
       INSERT INTO metrics_history (
-        id, timestamp,
+        id, server_id, timestamp,
         ping_ct, ping_cu, ping_cm, ping_bd,
         loss_ct, loss_cu, loss_cm, loss_bd
       )
-      VALUES ${latencyRow(1, start, 42)}, ${latencyRow(2, start, 99)}
+      VALUES ${latencyRow(1, start, 42, 'isolated-server-1')}, ${latencyRow(2, start, 99, 'isolated-server-2')}
     `).run();
 
     // 模拟 D1 返回的批次结果缺项：第一台正常，第二台拿不到结果
@@ -349,13 +350,13 @@ test('dashboard latency history drops rows older than a reused server start time
 
     await db.prepare(`
       INSERT INTO metrics_history (
-        id, timestamp,
+        id, server_id, timestamp,
         ping_ct, ping_cu, ping_cm, ping_bd,
         loss_ct, loss_cu, loss_cm, loss_bd
       )
       VALUES
-        ${latencyRow(partitionId, queryStart + 10 * 60_000, 11)},
-        ${latencyRow(partitionId, queryStart + 90 * 60_000, 77)}
+        ${latencyRow(partitionId, queryStart + 10 * 60_000, 11, 'server-reused-partition')},
+        ${latencyRow(partitionId, queryStart + 90 * 60_000, 77, 'server-reused-partition')}
     `).run();
 
     const history = await getDashboardLatencyHistory(db, [{
@@ -386,11 +387,11 @@ test('dashboard latency history falls back to per-server queries when batch retu
     const start = Date.UTC(2026, 6, 29, 5, 0, 0);
     await db.prepare(`
       INSERT INTO metrics_history (
-        id, timestamp,
+        id, server_id, timestamp,
         ping_ct, ping_cu, ping_cm, ping_bd,
         loss_ct, loss_cu, loss_cm, loss_bd
       )
-      VALUES ${latencyRow(1, start, 42)}
+      VALUES ${latencyRow(1, start, 42, 'non-array-server-1')}
     `).run();
 
     let batchCalled = false;

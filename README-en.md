@@ -661,14 +661,14 @@ After upgrading from older versions to versions with GPU, disk IO, packet loss, 
 
 | Cron | Description |
 | --- | --- |
-| `*/1 * * * *` | Detect offline nodes/resource alerts every minute |
-| `0 * * * *` | Run hourly combined tasks, including monthly table rotation, old table cleanup, and expiration checks at the configured notification timezone/hour |
+| `*/1 * * * *` | Detect offline nodes and resource alerts every minute (both skipped during Sunday 00:00–00:04 UTC / 08:00–08:04 CST rotation window) |
+| `0 * * * *` | Run hourly combined tasks, including weekly table rotation every Sunday at 00:00 UTC (08:00 CST), old table cleanup (two physical tables retained; query cap is 7 days), and expiration checks at the configured notification timezone/hour |
 
 ## Local Development
 
 ### Requirements
 
-- Node.js 20+
+- Node.js 22.12+
 - npm
 - Wrangler 4
 

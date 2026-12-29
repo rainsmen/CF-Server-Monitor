@@ -119,21 +119,44 @@ const handleResponse = async (res, options = {}) => {
   }
 }
 
-const doFetch = async (url, init, timeoutMs = null) => {
-  if (!timeoutMs) {
+const doFetch = async (url, init, timeoutMs = null, externalSignal = null) => {
+  if (!timeoutMs && !externalSignal) {
     return fetch(url, init)
   }
+  if (!timeoutMs) {
+    return fetch(url, { ...init, signal: externalSignal })
+  }
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let timedOut = false
+  const onExternalAbort = () => controller.abort()
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort()
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
   try {
     return await fetch(url, { ...init, signal: controller.signal })
+  } catch (e) {
+    if (e && e.name === 'AbortError' && timedOut) {
+      e.isTimeout = true
+    }
+    throw e
   } finally {
     clearTimeout(timer)
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort)
+    }
   }
 }
 
 const request = async (method, url, body, options = {}) => {
-  const { includeAuth = true, includeTurnstile = true, autoRedirect = true, baseUrl = null, timeoutMs = null } = options
+  const { includeAuth = true, includeTurnstile = true, autoRedirect = true, baseUrl = null, timeoutMs = null, signal = null } = options
   const headers = createHeaders(includeAuth, includeTurnstile, baseUrl, options)
   const base = baseUrl || getApiBases()[0]
 
@@ -143,10 +166,13 @@ const request = async (method, url, body, options = {}) => {
       headers,
       body: body != null ? JSON.stringify(body) : undefined,
       credentials: 'include'
-    }, timeoutMs)
+    }, timeoutMs, signal)
     return { ...(await handleResponse(res, { autoRedirect, baseUrl: base })), baseUrl: base }
   } catch (e) {
     if (e.name === 'AbortError') {
+      if (signal?.aborted && !e.isTimeout) {
+        return { error: 'aborted', status: 0, baseUrl: base, aborted: true }
+      }
       return { error: 'timeout', status: 0, baseUrl: base, timeout: true }
     }
     return { error: e.message || 'Network error', status: 0, baseUrl: base }
@@ -154,7 +180,7 @@ const request = async (method, url, body, options = {}) => {
 }
 
 const fetchWithBase = async (baseUrl, url, options, method = 'GET', body = null) => {
-  const { includeAuth = true, includeTurnstile = true, autoRedirect = true, timeoutMs = null } = options
+  const { includeAuth = true, includeTurnstile = true, autoRedirect = true, timeoutMs = null, signal = null } = options
   const headers = createHeaders(includeAuth, includeTurnstile, baseUrl, options)
 
   try {
@@ -163,11 +189,14 @@ const fetchWithBase = async (baseUrl, url, options, method = 'GET', body = null)
       headers,
       body,
       credentials: 'include'
-    }, timeoutMs)
+    }, timeoutMs, signal)
     const result = await handleResponse(res, { autoRedirect, baseUrl })
     return { ...result, baseUrl }
   } catch (e) {
     if (e.name === 'AbortError') {
+      if (signal?.aborted && !e.isTimeout) {
+        return { error: 'aborted', status: 0, baseUrl, aborted: true }
+      }
       return { error: 'timeout', status: 0, baseUrl, timeout: true }
     }
     throw e

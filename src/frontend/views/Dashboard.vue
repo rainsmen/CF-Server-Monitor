@@ -169,7 +169,7 @@
             <component
               :is="currentCardComponent"
               v-for="server in group.servers"
-              :key="server.id + '-' + currentView"
+              :key="getServerCompositeKey(server.id, server.source) + '-' + currentView"
               :server="server"
               :sys-config="sysConfig"
               :to="getServerLink(server)"
@@ -210,7 +210,7 @@
             </tr>
             <tr 
               v-for="server in filteredServers" 
-              :key="server.id"
+              :key="getServerCompositeKey(server.id, server.source)"
               @click="goToServer(server)"
               class="table-cursor-pointer"
               :data-region="(server.region || 'xx').toLowerCase()"
@@ -387,6 +387,7 @@ import { normalizeTimestamp as normalizeMetricTimestamp } from '../utils/time.js
 import { normalizeDashboardView, normalizeDisplayMode, resolveDisplayMode } from '../utils/displayMode.js'
 import { getPlaybackElapsedMs, resolvePlaybackCursor } from '../utils/playback.js'
 import { getMikusAssetUrl, isMikusThemeEnabled, normalizeThemeOptions, setMikusThemeClass } from '../utils/themeOptions.js'
+import { getServerCompositeKey, normalizeServerSource } from '../utils/dashboardServerKey.js'
 import {
   CURRENCY_SYMBOLS,
   DEFAULT_EXCHANGE_RATES,
@@ -737,6 +738,35 @@ const getUpdateTime = (lastUpdated) => {
 const PLAYBACK_TICK_MS = 1000
 const MAX_BUFFER_SAMPLES_PER_SERVER = 600
 const playbackBuffers = new Map()
+const serverIndexByKey = new Map()
+
+const rebuildServerIndex = () => {
+  serverIndexByKey.clear()
+  const list = servers.value || []
+  for (let i = 0; i < list.length; i++) {
+    const server = list[i]
+    if (!server?.id) continue
+    serverIndexByKey.set(getServerCompositeKey(server.id, server.source), i)
+  }
+}
+
+const findServerIndex = (serverId, source = '') => {
+  const key = getServerCompositeKey(serverId, source)
+  const cachedIdx = serverIndexByKey.get(key)
+  if (cachedIdx !== undefined) {
+    const candidate = servers.value[cachedIdx]
+    if (candidate && getServerCompositeKey(candidate.id, candidate.source) === key) {
+      return cachedIdx
+    }
+  }
+  const idx = servers.value.findIndex(s => getServerCompositeKey(s.id, s.source) === key)
+  if (idx >= 0) {
+    serverIndexByKey.set(key, idx)
+  } else {
+    serverIndexByKey.delete(key)
+  }
+  return idx
+}
 
 const getServerReportTimestamp = (server, fallback = null) => {
   return normalizeMetricTimestamp(server?.report_timestamp ?? server?.last_updated, fallback)
@@ -792,8 +822,11 @@ const toLiveSample = (serverId, data, timestamp, reportTs) => {
   }
 }
 
-const queueLiveSamples = (serverId, samples, reportTs, { replayCachedReport = false, reportAgeMs = 0 } = {}) => {
+const queueLiveSamples = (serverId, samples, reportTs, { replayCachedReport = false, reportAgeMs = 0, source = '' } = {}) => {
   if (!serverId || !Array.isArray(samples) || samples.length === 0) return
+
+  const normalizedSource = normalizeServerSource(source)
+  const serverKey = getServerCompositeKey(serverId, normalizedSource)
 
   const normalized = samples
     .map(sample => toLiveSample(serverId, sample.data, sample.ts, reportTs))
@@ -802,7 +835,8 @@ const queueLiveSamples = (serverId, samples, reportTs, { replayCachedReport = fa
 
   if (normalized.length === 0) return
 
-  const current = servers.value.find(s => s.id === serverId)
+  const currentIdx = findServerIndex(serverId, normalizedSource)
+  const current = currentIdx >= 0 ? servers.value[currentIdx] : null
   const currentTs = getServerSampleTimestamp(current)
   const currentDisplayTs = getServerDisplayTimestamp(current)
   const incoming = replayCachedReport
@@ -817,9 +851,9 @@ const queueLiveSamples = (serverId, samples, reportTs, { replayCachedReport = fa
   if (playbackStartTs === null) return
 
   if (incoming.length === 1) {
-    playbackBuffers.delete(serverId)
+    playbackBuffers.delete(serverKey)
     const sample = incoming[0]
-    applyServerSample(serverId, sample.data, sample.ts, playbackStartTs, reportTs)
+    applyServerSample(serverId, sample.data, sample.ts, playbackStartTs, reportTs, normalizedSource)
     return
   }
 
@@ -830,11 +864,15 @@ const queueLiveSamples = (serverId, samples, reportTs, { replayCachedReport = fa
     seen.add(sample.ts)
     unique.push(sample)
   }
-  playbackBuffers.set(serverId, unique.slice(-MAX_BUFFER_SAMPLES_PER_SERVER))
-  applyPlaybackSamplesForServer(serverId, playbackStartTs)
+  playbackBuffers.set(serverKey, {
+    serverId,
+    source: normalizedSource,
+    samples: unique.slice(-MAX_BUFFER_SAMPLES_PER_SERVER)
+  })
+  applyPlaybackSamplesForServer(serverKey, playbackStartTs)
 }
 
-const queueLiveMessage = (msg, { replayCachedReport = false } = {}) => {
+const queueLiveMessage = (msg, { replayCachedReport = false, source = '' } = {}) => {
   if (!msg || msg.type !== 'batchUpdate') return
 
   const messageReportTs = normalizeMetricTimestamp(msg.ts, Date.now())
@@ -846,6 +884,7 @@ const queueLiveMessage = (msg, { replayCachedReport = false } = {}) => {
     const samples = Array.isArray(update.samples) ? update.samples : []
     const reportTs = normalizeMetricTimestamp(update.reportTs ?? update.report_timestamp, messageReportTs)
     const reportAgeMs = replayCachedReport ? update.reportAgeMs : 0
+    const updateSource = normalizeServerSource(update.source ?? source ?? '')
 
     const liveSamples = []
     for (const sample of samples) {
@@ -857,7 +896,7 @@ const queueLiveMessage = (msg, { replayCachedReport = false } = {}) => {
         data
       })
     }
-    queueLiveSamples(update.serverId, liveSamples, reportTs, { replayCachedReport, reportAgeMs })
+    queueLiveSamples(update.serverId, liveSamples, reportTs, { replayCachedReport, reportAgeMs, source: updateSource })
   }
 }
 
@@ -867,15 +906,17 @@ const replayLatestReportUpdates = (data) => {
   queueLiveMessage({ type: 'batchUpdate', ts: Date.now(), updates }, { replayCachedReport: true })
 }
 
-const applyServerSample = (serverId, data, sampleTs, displayTs, reportTs = null) => {
+const applyServerSample = (serverId, data, sampleTs, displayTs, reportTs = null, source = '') => {
   if (!serverId || !data) return
-  const idx = servers.value.findIndex(s => s.id === serverId)
+  const normalizedSource = normalizeServerSource(source)
+  const idx = findServerIndex(serverId, normalizedSource)
   const existing = idx >= 0 ? servers.value[idx] : null
   const currentReportTs = getServerReportTimestamp(existing, null)
   const nextReportTs = normalizeMetricTimestamp(reportTs, currentReportTs || now.value)
   const merged = withDisplayTiming({
     ...data,
     id: serverId,
+    source: existing?.source ?? normalizedSource,
     report_timestamp: nextReportTs,
     last_updated: nextReportTs,
     sample_timestamp: sampleTs,
@@ -886,29 +927,31 @@ const applyServerSample = (serverId, data, sampleTs, displayTs, reportTs = null)
     servers.value[idx] = { ...servers.value[idx], ...merged }
   } else {
     servers.value.push({ ...merged, name: serverId })
+    serverIndexByKey.set(getServerCompositeKey(serverId, merged.source), servers.value.length - 1)
   }
 }
 
-const applyPlaybackSamplesForServer = (serverId, displayTs = null) => {
-  const samples = playbackBuffers.get(serverId)
-  if (!samples || samples.length === 0) return
-  const server = servers.value.find(s => s.id === serverId)
+const applyPlaybackSamplesForServer = (serverKey, displayTs = null) => {
+  const entry = playbackBuffers.get(serverKey)
+  if (!entry || !Array.isArray(entry.samples) || entry.samples.length === 0) return
+  const idx = findServerIndex(entry.serverId, entry.source)
+  const server = idx >= 0 ? servers.value[idx] : null
   const ownTs = normalizeMetricTimestamp(displayTs, getServerDisplayTimestamp(server))
   if (!ownTs) return
 
   let selected = null
-  while (samples.length > 0 && samples[0].ts <= ownTs) {
-    selected = samples.shift()
+  while (entry.samples.length > 0 && entry.samples[0].ts <= ownTs) {
+    selected = entry.samples.shift()
   }
   if (selected) {
-    applyServerSample(serverId, selected.data, selected.ts, ownTs, selected.reportTs)
+    applyServerSample(entry.serverId, selected.data, selected.ts, ownTs, selected.reportTs, entry.source)
   }
-  if (samples.length === 0) playbackBuffers.delete(serverId)
+  if (entry.samples.length === 0) playbackBuffers.delete(serverKey)
 }
 
 const applyPlaybackSamples = () => {
-  for (const serverId of Array.from(playbackBuffers.keys())) {
-    applyPlaybackSamplesForServer(serverId)
+  for (const serverKey of Array.from(playbackBuffers.keys())) {
+    applyPlaybackSamplesForServer(serverKey)
   }
 }
 
@@ -969,12 +1012,19 @@ const runDashboardTick = () => {
 }
 
 const mergeServersIntoList = (rawServers) => {
-  const existingById = new Map(servers.value.map(s => [s.id, s]))
+  const existingByKey = new Map(servers.value.map(s => [getServerCompositeKey(s.id, s.source), s]))
   return rawServers.map(s => {
-    const prev = existingById.get(s.id)
+    const key = getServerCompositeKey(s.id, s.source)
+    const prev = existingByKey.get(key)
     const sampleTs = normalizeMetricTimestamp(s.sample_timestamp ?? s.timestamp ?? s.last_updated, getServerSampleTimestamp(prev))
     const reportTs = normalizeMetricTimestamp(s.report_timestamp ?? s.last_updated, getServerReportTimestamp(prev, null))
-    return withDisplayTiming({ ...prev, ...s, sample_timestamp: sampleTs, report_timestamp: reportTs }, sampleTs, now.value)
+    return withDisplayTiming({
+      ...prev,
+      ...s,
+      source: normalizeServerSource(s.source ?? prev?.source ?? ''),
+      sample_timestamp: sampleTs,
+      report_timestamp: reportTs
+    }, sampleTs, now.value)
   })
 }
 
@@ -1007,11 +1057,13 @@ const refreshData = async () => {
 
     try {
       const data = await fetchServersAllWithProgress((data) => {
+        if (isUnmounted) return
         const rawServers = Array.isArray(data.servers)
           ? data.servers
           : Object.entries(data.latestMetricsMap || {}).map(([id, metrics]) => ({ id, ...metrics }))
 
         servers.value = mergeServersIntoList(rawServers)
+        rebuildServerIndex()
         recomputeStats(now.value)
 
         sysConfig.value = {
@@ -1039,6 +1091,7 @@ const refreshData = async () => {
         drawMarkers()
         sitesRemaining.value = Math.max(0, sitesRemaining.value - 1)
       })
+      if (isUnmounted) return
       replayLatestReportUpdates(data)
     } catch (e) {
       console.log('[INFO] Multi-site refresh error:', e)
@@ -1051,13 +1104,14 @@ const refreshData = async () => {
   // Single-site fallback
   try {
     const data = await fetchServersAll()
-    if (!data) return
+    if (isUnmounted || !data) return
 
     const rawServers = Array.isArray(data.servers)
       ? data.servers
       : Object.entries(data.latestMetricsMap || {}).map(([id, metrics]) => ({ id, ...metrics }))
 
     servers.value = mergeServersIntoList(rawServers)
+    rebuildServerIndex()
     replayLatestReportUpdates(data)
     recomputeStats(now.value)
 
@@ -1097,6 +1151,7 @@ let liveSockets = []
 let liveConnectionClosedByUser = false
 let themeObserver = null
 let timeUpdateInterval = null
+let isUnmounted = false
 
 const stopLiveSockets = () => {
   if (liveSockets.length === 0) return
@@ -1115,12 +1170,13 @@ const startLiveSocket = () => {
 
   stopLiveSockets()
   const bases = getApiBases()
+  const normalizedBases = bases.map(normalizeServerSource)
 
   // 按 source 分组，每个 apiBase 只传自己的 server IDs
   const idsByIndex = new Map()
   for (const s of servers.value) {
     if (!s.id || !s.source) continue
-    const idx = bases.indexOf(s.source)
+    const idx = normalizedBases.indexOf(normalizeServerSource(s.source))
     if (idx === -1) continue
     if (!idsByIndex.has(idx)) idsByIndex.set(idx, [])
     idsByIndex.get(idx).push(s.id)
@@ -1132,7 +1188,7 @@ const startLiveSocket = () => {
     liveSockets = [createLiveSocket('all', {
       replay: false,
       timeoutMinutes: sysConfig.value.frontend_ws_timeout_minutes,
-      onMessage: queueLiveMessage,
+      onMessage: (msg) => queueLiveMessage(msg),
       onTimeout: () => {
         showLiveTimeoutModal.value = true
       },
@@ -1144,13 +1200,14 @@ const startLiveSocket = () => {
   }
 
   // 为每个 API base 创建独立的 WebSocket 连接，跳过没有服务器的 base
-  liveSockets = bases.map((_, index) => {
+  liveSockets = bases.map((baseUrl, index) => {
     const ids = idsByIndex.get(index)
     if (!ids || ids.length === 0) return null
+    const normalizedBaseUrl = normalizeServerSource(baseUrl)
     return createLiveSocket('all', {
       replay: false,
       timeoutMinutes: sysConfig.value.frontend_ws_timeout_minutes,
-      onMessage: queueLiveMessage,
+      onMessage: (msg) => queueLiveMessage(msg, { source: normalizedBaseUrl }),
       onTimeout: () => {
         showLiveTimeoutModal.value = true
       },
@@ -1312,10 +1369,11 @@ const drawMarkers = () => {
 const getServerLink = (server) => {
   const bases = getApiBases()
   if (bases.length === 0) return `/server/${server.id}`
-  
-  const apiIndex = bases.indexOf(server.source)
+
+  const normalizedSource = normalizeServerSource(server.source)
+  const apiIndex = bases.findIndex(base => normalizeServerSource(base) === normalizedSource)
   if (apiIndex === -1 || apiIndex === 0) return `/server/${server.id}`
-  
+
   return `/server/${server.id}?apiIndex=${apiIndex}`
 }
 
@@ -1331,10 +1389,12 @@ const handleThemeOptionsChanged = (event) => {
 }
 
 onMounted(async () => {
+  isUnmounted = false
   financeCurrency.value = getStoredFinanceCurrency()
   loadFinanceRates()
 
   await loadDashboardConfig()
+  if (isUnmounted) return
   const rawSavedView = localStorage.getItem(STORAGE.VIEW_PREFERENCE)
   const savedView = normalizeDashboardView(rawSavedView, sysConfig.value.display_mode)
   currentView.value = savedView
@@ -1342,7 +1402,9 @@ onMounted(async () => {
     localStorage.setItem(STORAGE.VIEW_PREFERENCE, savedView)
   }
   await refreshData()
+  if (isUnmounted) return
   await nextTick()
+  if (isUnmounted) return
   scheduleFilterMeasurement()
   if (window.ResizeObserver && filterWrap.value) {
     filterResizeObserver = new ResizeObserver(scheduleFilterMeasurement)
@@ -1375,6 +1437,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  isUnmounted = true
   document.removeEventListener('visibilitychange', handleVisibility)
   document.removeEventListener('click', closeFilterMoreOnOutsideClick)
   window.removeEventListener('theme-options-changed', handleThemeOptionsChanged)

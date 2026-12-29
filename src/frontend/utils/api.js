@@ -382,18 +382,35 @@ export const fetchServersAllWithProgress = async (onResult) => {
   return mergedData
 }
 
-export const fetchServerDetail = async (id, apiIndex = 0) => {
-  const result = await http.getByIndex(`/api/server?id=${id}`, apiIndex)
-  if (result.error) return null
+export const fetchServerDetail = async (id, apiIndex = 0, options = {}) => {
+  const { throwOnError = false, ...requestOptions } = options
+  const result = await http.getByIndex(`/api/server?id=${id}`, apiIndex, requestOptions)
+  if (result.error) {
+    if (throwOnError) {
+      const error = new Error(result.message || result.error)
+      error.code = result.code
+      error.status = result.status
+      error.timeout = Boolean(result.timeout)
+      error.aborted = Boolean(result.aborted)
+      throw error
+    }
+    return null
+  }
   return result.data
 }
 
-export const fetchAllHistory = async (id, hours, apiIndex = 0) => {
-  const result = await http.getByIndex(`/api/history/all?id=${id}&hours=${hours}`, apiIndex, { autoRedirect: false })
+export const fetchAllHistory = async (id, hours, apiIndex = 0, options = {}) => {
+  const result = await http.getByIndex(
+    `/api/history/all?id=${id}&hours=${hours}`,
+    apiIndex,
+    { autoRedirect: false, ...options }
+  )
   if (result.error) {
     const error = new Error(result.error)
     error.code = result.code
     error.status = result.status
+    error.timeout = Boolean(result.timeout)
+    error.aborted = Boolean(result.aborted)
     error.message = result.message || result.error
     throw error
   }

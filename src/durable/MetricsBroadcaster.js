@@ -1342,7 +1342,12 @@ export class MetricsBroadcaster {
         aggregateForWrite,
         state.pendingHistoryAggregate
       );
-      throw e;
+      console.error('[update-ws] Failed to persist metrics history:', e?.message || e);
+      return {
+        persisted: false,
+        nextD1WriteAfterMs: 0,
+        error: e?.message || 'persist_failed'
+      };
     } finally {
       state.flushing = false;
       this.agentHistoryWrites.set(serverId, state);
@@ -1462,6 +1467,7 @@ export class MetricsBroadcaster {
       persisted: persisted.persisted,
       nextD1WriteAfterMs: persisted.nextD1WriteAfterMs,
       nextWssReportAfterMs,
+      ...(persisted.error ? { persistError: persisted.error } : {}),
       ...(configAck || {})
     });
   }

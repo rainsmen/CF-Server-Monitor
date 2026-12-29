@@ -4,12 +4,14 @@ export function shouldUseSparseHistorySampling(queryHours) {
   return queryHours > SPARSE_HISTORY_MIN_HOURS;
 }
 
-function buildSampleJsonExpression(tableName, jsonColumns, sampleOrder) {
+function buildSampleJsonExpression(tableName, jsonColumns, sampleOrder, { hasServerId = false, hasMinId = false } = {}) {
+  const lowerBound = hasMinId ? 'MAX(ranges.start_id, ?)' : 'ranges.start_id';
+  const serverFilter = hasServerId ? '\n      AND server_id = ?' : '';
   return `(
     SELECT json_object(${jsonColumns})
     FROM ${tableName}
-    WHERE id >= ranges.start_id
-      AND id < ranges.end_id
+    WHERE id >= ${lowerBound}
+      AND id < ranges.end_id${serverFilter}
     ORDER BY id ${sampleOrder}
     LIMIT 1
   )`;
@@ -24,13 +26,26 @@ export function buildSparseHistoryQuery({
   idPrefix,
   oldTableExists,
   tableBoundary,
-  sampleOrder = 'ASC'
+  sampleOrder = 'ASC',
+  serverId = null,
+  minId = null
 }) {
   const columnList = columns.split(',').map(column => column.trim()).filter(Boolean);
   const jsonColumns = ['timestamp', ...columnList]
     .flatMap(column => [`'${column}'`, column])
     .join(', ');
   const normalizedSampleOrder = String(sampleOrder).toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
+  const normalizedServerId = serverId !== null && serverId !== undefined && String(serverId).trim() !== ''
+    ? String(serverId)
+    : null;
+  const numericMinId = minId !== null && minId !== undefined ? Number(minId) : NaN;
+  const hasMinId = Number.isFinite(numericMinId) && numericMinId > 0;
+  const hasServerId = normalizedServerId !== null;
+  const sampleOptions = { hasServerId, hasMinId };
+  const sampleBindValues = [];
+  if (hasMinId) sampleBindValues.push(numericMinId);
+  if (hasServerId) sampleBindValues.push(normalizedServerId);
+
   const bindValues = [
     queryStart,
     firstRangeEnd,
@@ -40,16 +55,26 @@ export function buildSparseHistoryQuery({
     idPrefix,
     idPrefix
   ];
-  const currentSample = buildSampleJsonExpression('metrics_history', jsonColumns, normalizedSampleOrder);
+  const currentSample = buildSampleJsonExpression('metrics_history', jsonColumns, normalizedSampleOrder, sampleOptions);
   let sampleExpression = currentSample;
 
   if (oldTableExists) {
-    const oldSample = buildSampleJsonExpression('metrics_history_old', jsonColumns, normalizedSampleOrder);
-    sampleExpression = `COALESCE(
+    const oldSample = buildSampleJsonExpression('metrics_history_old', jsonColumns, normalizedSampleOrder, sampleOptions);
+    if (normalizedSampleOrder === 'DESC') {
+      sampleExpression = `COALESCE(
+        CASE WHEN ranges.range_end > ? THEN ${currentSample} END,
+        CASE WHEN ranges.range_start < ? THEN ${oldSample} END
+      )`;
+      bindValues.push(tableBoundary, ...sampleBindValues, tableBoundary, ...sampleBindValues);
+    } else {
+      sampleExpression = `COALESCE(
         CASE WHEN ranges.range_start < ? THEN ${oldSample} END,
         CASE WHEN ranges.range_end > ? THEN ${currentSample} END
       )`;
-    bindValues.push(tableBoundary, tableBoundary);
+      bindValues.push(tableBoundary, ...sampleBindValues, tableBoundary, ...sampleBindValues);
+    }
+  } else {
+    bindValues.push(...sampleBindValues);
   }
 
   return {

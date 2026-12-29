@@ -229,7 +229,16 @@ export default {
 
     const isApiRequest = path.startsWith('/api/') || path.startsWith('/admin/api');
     if (path === '/api/config' || path === '/api/theme_options' || path === '/clearHistory') {
-      await initDatabase(env.DB);
+      try {
+        await initDatabase(env.DB);
+      } catch (initError) {
+        console.error('[initDatabase] 初始化失败:', initError?.message || initError);
+        return applyCors(
+          createErrorResponse('Database initialization failed', 503),
+          request,
+          corsAllowedOrigins
+        );
+      }
     }
 
     // /api/config 在不带 X-Turnstile-Token 且不带 X-Turnstile-Verified 时仍然 bypass（用于初始化判断是否需要验证），
@@ -496,16 +505,24 @@ export default {
     } else if (cron === '0 * * * *') {
       if (day === 0 && hour === 0) {
         debug('[Cron] 开始执行每周数据清理任务（表轮换）');
-        await weeklyCleanup(env.DB);
-        debug('[Cron] 每周数据清理任务完成');
+        const cleanupResult = await weeklyCleanup(env.DB, { now: now.getTime() });
+        if (!cleanupResult?.success) {
+          console.error('[Cron] 每周数据清理任务失败:', cleanupResult?.stage || 'unknown', cleanupResult?.error || 'unknown');
+        } else {
+          debug('[Cron] 每周数据清理任务完成', cleanupResult.skipped ? '(skipped)' : '');
+        }
       }
       debug('[Cron] 检查是否到达服务器到期检测时间');
       await checkExpiringServers(env.DB, { scheduled: true, now: now.getTime() });
     }else if(env.DEBUG == 1){
       if (cron === '0 0 * * 0') {
         debug('[Cron DEBUG] 开始执行每周数据清理任务（表轮换）');
-        await weeklyCleanup(env.DB);
-        debug('[Cron DEBUG] 每周数据清理任务完成');
+        const cleanupResult = await weeklyCleanup(env.DB, { now: now.getTime() });
+        if (!cleanupResult?.success) {
+          console.error('[Cron DEBUG] 每周数据清理任务失败:', cleanupResult?.stage || 'unknown', cleanupResult?.error || 'unknown');
+        } else {
+          debug('[Cron DEBUG] 每周数据清理任务完成', cleanupResult.skipped ? '(skipped)' : '');
+        }
       } else if (cron === '0 12 * * *') {
         debug('[Cron DEBUG] 开始执行服务器到期检测');
         await checkExpiringServers(env.DB);

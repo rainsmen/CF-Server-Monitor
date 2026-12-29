@@ -141,7 +141,7 @@ test('未达阈值：不发送、不写', async () => {
   assert.equal(writes.length, 0);
 });
 
-test('首次跨阈值：发一条通知并写入 {u,th,lim}', async () => {
+test('首次跨阈值：先占位、发一条通知再提交 {u,th,lim}', async () => {
   const used = 820 * GB;
   const { writes, patches, fetchCalls: f } = await run(
     makeServer(),
@@ -149,14 +149,20 @@ test('首次跨阈值：发一条通知并写入 {u,th,lim}', async () => {
     makeSiteSettings({ traffic_alert_threshold: '80' })
   );
   assert.equal(f, 1, '应发送一次');
-  assert.equal(writes.length, 1);
+  assert.equal(writes.length, 2, '应先占位再提交最终状态');
   assert.match(writes[0].sql, /SET traffic_alert_state = \?/);
-  const stored = JSON.parse(writes[0].args[0]);
+  const claim = JSON.parse(writes[0].args[0]);
+  assert.equal(claim.pending, true);
+  assert.equal(claim.u, used);
+  assert.equal(claim.th, 80);
+  assert.equal(claim.lim, 1000);
+  const stored = JSON.parse(writes[1].args[0]);
+  assert.equal(stored.pending, undefined);
   assert.equal(stored.u, used);
   assert.equal(stored.th, 80);
   assert.equal(stored.lim, 1000);
-  assert.equal(patches.length, 1);
-  assert.equal(patches[0].value, writes[0].args[0]);
+  assert.equal(patches.length, 2);
+  assert.equal(patches[1].value, writes[1].args[0]);
 });
 
 test('同账期已发（th/lim 一致且未回落）：抑制', async () => {
@@ -248,7 +254,7 @@ test('未配置通知渠道：不发也不写', async () => {
   assert.equal(writes.length, 0);
 });
 
-test('meta.changes=0（并发被抢先写）：发送后不刷新缓存', async () => {
+test('meta.changes=0（并发被抢先占位）：不发送也不刷新缓存', async () => {
   const used = 820 * GB;
   const { patches, fetchCalls: f } = await run(
     makeServer(),
@@ -256,6 +262,6 @@ test('meta.changes=0（并发被抢先写）：发送后不刷新缓存', async 
     makeSiteSettings({ traffic_alert_threshold: '80' }),
     { changes: 0 }
   );
-  assert.equal(f, 1, '先通知仍会发出');
+  assert.equal(f, 0, 'CAS 占位失败不应发送通知');
   assert.equal(patches.length, 0, 'changes=0 不刷缓存');
 });

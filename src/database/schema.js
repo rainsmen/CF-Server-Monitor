@@ -126,7 +126,9 @@ export async function initDatabase(db) {
     debug('✅ 数据库初始化完成');
     dbInitialized = true;
   } catch (e) {
+    dbInitialized = false;
     console.error('❌ 数据库初始化失败:', e);
+    throw e;
   }
 }
 
@@ -168,6 +170,7 @@ function buildHistorySourceQuery(tableName, columns) {
     SELECT timestamp, ${columns} FROM ${tableName}
     WHERE id >= ?
       AND id <= ?
+      AND server_id = ?
   `;
 }
 
@@ -264,7 +267,9 @@ export async function getMetricsHistory(
       intervalMs,
       idPrefix,
       oldTableExists,
-      tableBoundary: thisSunday.getTime()
+      tableBoundary: thisSunday.getTime(),
+      serverId,
+      minId: idRange.startId
     });
 
     debug('[History] SPARSE ID SAMPLING:', sparseQuery.bindValues.length, 'bind values');
@@ -280,12 +285,12 @@ export async function getMetricsHistory(
     const bindValues = [];
 
     sourceQueries.push(buildHistorySourceQuery('metrics_history', sourceColumns));
-    bindValues.push(idRange.startId, idRange.endId);
+    bindValues.push(idRange.startId, idRange.endId, serverId);
 
     if (oldTableExists) {
       debug('[History] 跨周查询，合并 metrics_history 和 metrics_history_old');
       sourceQueries.push(buildHistorySourceQuery('metrics_history_old', sourceColumns));
-      bindValues.push(idRange.startId, idRange.endId);
+      bindValues.push(idRange.startId, idRange.endId, serverId);
     }
 
     bindValues.push(intervalMs);
@@ -494,6 +499,9 @@ export async function getDashboardLatencyHistory(db, servers, options = {}) {
       }
 
       const idPrefix = getHistoryIdRange(historyInfo.partitionId).startId;
+      const minId = historyInfo.startTimestamp > 0
+        ? getHistoryIdRange(historyInfo.partitionId, historyInfo.startTimestamp).startId
+        : null;
       const sparseQuery = buildSparseHistoryQuery({
         columns,
         queryStart,
@@ -503,7 +511,9 @@ export async function getDashboardLatencyHistory(db, servers, options = {}) {
         idPrefix,
         oldTableExists,
         tableBoundary: thisSunday.getTime(),
-        sampleOrder: 'DESC'
+        sampleOrder: 'DESC',
+        serverId,
+        minId
       });
       items.push({ serverId, sparseQuery, minTimestamp: historyInfo.startTimestamp });
     } catch (e) {
@@ -557,38 +567,119 @@ export async function getDashboardLatencyHistory(db, servers, options = {}) {
 }
 
 
-export async function weeklyCleanup(db) {
+const WEEKLY_CLEANUP_STATE_KEY = 'weekly_cleanup_state';
+
+function getUtcWeekStartKey(now = Date.now()) {
+  const date = new Date(now);
+  const sunday = new Date(Date.UTC(
+    date.getUTCFullYear(),
+    date.getUTCMonth(),
+    date.getUTCDate() - date.getUTCDay()
+  ));
+  return sunday.toISOString().slice(0, 10);
+}
+
+async function readWeeklyCleanupState(db) {
   try {
-    debug('[Cleanup] 开始执行表轮换操作...');
-    
-    // 1. 删除旧的 metrics_history_old 表（如果存在）
-    await db.prepare(`DROP TABLE IF EXISTS metrics_history_old`).run();
-    debug('[Cleanup] 已删除旧的 metrics_history_old 表');
-    
-    // 2. 将 metrics_history 重命名为 metrics_history_old
-    const currentTable = await db.prepare(
-      `SELECT name FROM sqlite_master WHERE type='table' AND name='metrics_history'`
-    ).first();
-    
-    if (currentTable) {
-      await db.prepare(`ALTER TABLE metrics_history RENAME TO metrics_history_old`).run();
-      debug('[Cleanup] 已将 metrics_history 重命名为 metrics_history_old');
+    const row = await db.prepare(
+      `SELECT value FROM settings WHERE key = ?`
+    ).bind(WEEKLY_CLEANUP_STATE_KEY).first();
+    if (!row?.value) return null;
+    const parsed = JSON.parse(row.value);
+    if (!parsed || typeof parsed !== 'object') return null;
+    return parsed;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function saveWeeklyCleanupState(db, state) {
+  try {
+    await db.prepare(
+      `INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`
+    ).bind(WEEKLY_CLEANUP_STATE_KEY, JSON.stringify(state)).run();
+  } catch (e) {
+    console.warn('[Cleanup] 保存轮换状态失败:', e?.message || e);
+  }
+}
+
+export async function weeklyCleanup(db, { now = Date.now() } = {}) {
+  const week = getUtcWeekStartKey(now);
+  let stage = 'prepare';
+
+  try {
+    debug('[Cleanup] 开始执行表轮换操作...', { week });
+
+    const tableExists = async (name) => Boolean(await db.prepare(
+      `SELECT name FROM sqlite_master WHERE type='table' AND name=?`
+    ).bind(name).first());
+
+    const prevState = await readWeeklyCleanupState(db);
+    const currentTableExists = await tableExists('metrics_history');
+    const oldTableExists = await tableExists('metrics_history_old');
+
+    if (prevState?.week === week && prevState?.stage === 'completed' && currentTableExists) {
+      debug('[Cleanup] 本周已完成表轮换，跳过重复执行:', week);
+      return {
+        success: true,
+        skipped: true,
+        week,
+        stage: 'completed',
+        message: '本周表轮换已完成，跳过重复执行'
+      };
     }
-  
-    // 3. 重新初始化数据库以创建新的 metrics_history 表
+
+    const shouldSkipRotation =
+      (prevState?.week === week && prevState?.stage === 'rotated') ||
+      (!currentTableExists && oldTableExists);
+
+    if (!shouldSkipRotation) {
+      stage = 'drop_old';
+      await db.prepare(`DROP TABLE IF EXISTS metrics_history_old`).run();
+      debug('[Cleanup] 已删除旧的 metrics_history_old 表');
+
+      if (currentTableExists) {
+        stage = 'rename_current';
+        await db.prepare(`ALTER TABLE metrics_history RENAME TO metrics_history_old`).run();
+        debug('[Cleanup] 已将 metrics_history 重命名为 metrics_history_old');
+      }
+
+      stage = 'rotated';
+      await saveWeeklyCleanupState(db, { week, stage: 'rotated', updatedAt: now });
+    } else {
+      debug('[Cleanup] 检测到本周已完成轮换但缺少新表，跳过 DROP/RENAME 直接重建:', week);
+    }
+
+    stage = 'recreate';
     dbInitialized = false;
     await initDatabase(db);
 
+    clearDashboardLatencyHistoryCache();
+    stage = 'completed';
+    await saveWeeklyCleanupState(db, { week, stage: 'completed', updatedAt: now });
+
     debug('[Cleanup] 已创建新的 metrics_history 表');
-    
+
     return {
       success: true,
+      skipped: false,
+      week,
+      stage: 'completed',
       message: '表轮换成功'
     };
   } catch (e) {
-    console.error('[Cleanup] 表轮换失败:', e);
-    return { success: false, error: e.message };
+    console.error(`[Cleanup] 表轮换失败 (stage=${stage}, week=${week}):`, e);
+    return { success: false, week, stage, error: e.message };
   }
+}
+
+function isDuplicateHistoryIdError(error) {
+  const message = String(error?.message || error?.cause?.message || '');
+  const code = String(error?.code || error?.cause?.code || '');
+  return (
+    /UNIQUE constraint failed|PRIMARY KEY constraint failed|SQLITE_CONSTRAINT_PRIMARYKEY|SQLITE_CONSTRAINT_UNIQUE/i.test(message) ||
+    /SQLITE_CONSTRAINT_PRIMARYKEY|SQLITE_CONSTRAINT_UNIQUE/i.test(code)
+  );
 }
 
 export async function saveMetricsHistory(db, serverId, historyPartitionId, metrics, regionCode = '', timestamp = null, agentVersion = '') {
@@ -681,18 +772,27 @@ export async function saveMetricsHistory(db, serverId, historyPartitionId, metri
 
   try {
     await insertHistoryRow();
+    return { persisted: true, duplicate: false };
   } catch (e) {
+    if (isDuplicateHistoryIdError(e)) {
+      return { persisted: true, duplicate: true };
+    }
     if (e?.message && /has no column/i.test(e.message)) {
       console.warn('检测到数据库字段缺失，尝试添加缺失字段...');
       await addHistoryColumns(db);
       try {
         await insertHistoryRow();
+        return { persisted: true, duplicate: false };
       } catch (retryError) {
+        if (isDuplicateHistoryIdError(retryError)) {
+          return { persisted: true, duplicate: true };
+        }
         console.error('保存历史数据失败:', retryError);
+        throw retryError;
       }
-      return;
     }
     console.error('保存历史数据失败:', e);
+    throw e;
   }
 }
 
@@ -711,9 +811,10 @@ export async function getLatestMetrics(db, serverId, server = null) {
       SELECT * FROM metrics_history
       WHERE id >= ?
         AND id <= ?
+        AND server_id = ?
       ORDER BY id DESC
       LIMIT 1
-    `).bind(startId, endId).first();
+    `).bind(startId, endId, serverId).first();
     return result ? normalizeProbeMetricRow(result) : null;
   } catch (e) {
     console.error('获取最新指标数据失败:', e);
@@ -766,8 +867,8 @@ export async function getLatestMetricsForAllServers(db) {
       try {
         batchResults = await db.batch(chunk.map(item =>
           db.prepare(
-            'SELECT * FROM metrics_history WHERE id >= ? AND id <= ? ORDER BY id DESC LIMIT 1'
-          ).bind(item.startId, item.endId)
+            'SELECT * FROM metrics_history WHERE id >= ? AND id <= ? AND server_id = ? ORDER BY id DESC LIMIT 1'
+          ).bind(item.startId, item.endId, item.server.id)
         ));
       } catch (batchError) {
         // 整批失败时回退逐台查询，保持"单台异常不影响其它台"的既有语义
@@ -823,7 +924,7 @@ function extractTimestampsFromMetricsCache(cache, servers = null) {
  * @returns {Promise<Map|null>} 成功返回 Map<serverId, timestamp>（可能为空 Map）；
  *   查询失败且无可回退缓存时返回 null，调用方应跳过本次检测，避免误判为全部离线。
  */
-export async function getLatestTimestampsForAllServers(db, { servers = null } = {}) {
+export async function getLatestTimestampsForAllServers(db, { servers = null, allowStaleCacheOnError = true } = {}) {
   const now = Date.now();
   const cacheInfo = getLatestMetricsCache();
   if (cacheInfo.cache && now - cacheInfo.time < cacheInfo.ttl) {
@@ -854,8 +955,8 @@ export async function getLatestTimestampsForAllServers(db, { servers = null } = 
       const chunk = items.slice(offset, offset + LATEST_QUERY_CHUNK_SIZE);
       const batchResults = await db.batch(chunk.map(item =>
         db.prepare(
-          'SELECT timestamp FROM metrics_history WHERE id >= ? AND id <= ? ORDER BY id DESC LIMIT 1'
-        ).bind(item.startId, item.endId)
+          'SELECT timestamp FROM metrics_history WHERE id >= ? AND id <= ? AND server_id = ? ORDER BY id DESC LIMIT 1'
+        ).bind(item.startId, item.endId, item.serverId)
       ));
       for (let index = 0; index < chunk.length; index++) {
         const rows = batchResults[index] && batchResults[index].results;
@@ -867,6 +968,9 @@ export async function getLatestTimestampsForAllServers(db, { servers = null } = 
     return collected;
   } catch (e) {
     console.error('获取所有服务器最新时间戳失败:', e);
+    if (!allowStaleCacheOnError) {
+      return null;
+    }
     // 查询失败时回退到（可能已过期的）完整缓存；无缓存则返回 null 让调用方跳过本次检测，
     // 避免把查询失败误判为全部服务器离线而误发告警
     return cacheInfo.cache ? extractTimestampsFromMetricsCache(cacheInfo.cache, servers) : null;

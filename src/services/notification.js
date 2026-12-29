@@ -306,8 +306,12 @@ function buildGroupedResourceAlertEntries(nodes, valueKey, messages) {
 
     let group = groups.get(serverName);
     if (!group) {
-      group = { serverName, metrics: [], seen: new Set() };
+      group = { serverName, metrics: [], seen: new Set(), stateKeys: new Set() };
       groups.set(serverName, group);
+    }
+
+    if (item.stateKey) {
+      group.stateKeys.add(item.stateKey);
     }
 
     for (const metric of sourceMetrics) {
@@ -322,20 +326,22 @@ function buildGroupedResourceAlertEntries(nodes, valueKey, messages) {
     .filter(group => group.metrics.length > 0)
     .map(group => ({
       serverName: group.serverName,
+      stateKeys: Array.from(group.stateKeys),
       text: `${group.serverName}  ${group.metrics.join('  ')}`
     }));
 }
 
-function appendResourceAlertNotificationChunks(payloads, entries, options) {
+function appendResourceAlertNotificationChunks(payloads, entries, options, includeStateKeys = false) {
   if (!Array.isArray(entries) || entries.length === 0) return;
 
   let chunkEntries = [];
   let chunkClients = [];
+  let chunkStateKeys = new Set();
   const flush = () => {
     if (chunkEntries.length === 0) return;
 
     const nodeList = chunkEntries.map(entry => entry.text).join('\n');
-    payloads.push({
+    const payload = {
       msg: nodeList,
       context: {
         event: options.event,
@@ -344,9 +350,14 @@ function appendResourceAlertNotificationChunks(payloads, entries, options) {
         count: new Set(chunkClients).size || chunkEntries.length,
         message: nodeList
       }
-    });
+    };
+    if (includeStateKeys) {
+      payload.stateKeys = Array.from(chunkStateKeys);
+    }
+    payloads.push(payload);
     chunkEntries = [];
     chunkClients = [];
+    chunkStateKeys = new Set();
   };
 
   for (const entry of entries) {
@@ -358,31 +369,39 @@ function appendResourceAlertNotificationChunks(payloads, entries, options) {
     }
     chunkEntries.push(entry);
     if (entry.serverName) chunkClients.push(entry.serverName);
+    for (const key of entry.stateKeys || []) chunkStateKeys.add(key);
   }
 
   flush();
 }
 
-export function buildResourceAlertNotificationPayloads(alertNodes, recoveredNodes, settings = {}) {
+function buildResourceAlertNotificationBatches(alertNodes, recoveredNodes, settings = {}) {
   const messages = getNotificationMessages(settings);
-  const payloads = [];
+  const batches = [];
   appendResourceAlertNotificationChunks(
-    payloads,
+    batches,
     buildGroupedResourceAlertEntries(alertNodes, 'triggerValue', messages),
     {
       event: messages.events.resourceAlert,
       emoji: '❌'
-    }
+    },
+    true
   );
   appendResourceAlertNotificationChunks(
-    payloads,
+    batches,
     buildGroupedResourceAlertEntries(recoveredNodes, 'current', messages),
     {
       event: messages.events.resourceRecovered,
       emoji: '✅'
-    }
+    },
+    true
   );
-  return payloads;
+  return batches;
+}
+
+export function buildResourceAlertNotificationPayloads(alertNodes, recoveredNodes, settings = {}) {
+  return buildResourceAlertNotificationBatches(alertNodes, recoveredNodes, settings)
+    .map(({ msg, context }) => ({ msg, context }));
 }
 
 async function evaluateResourceAlertRules(stub, ruleRequests) {
@@ -800,16 +819,23 @@ function hasNotificationTarget(settings) {
   return String(settings?.tg_bot_token || '').trim().length > 0;
 }
 
-// ===== 月流量阈值告警（上报路径触发，账期重置=数值回落，状态={u,th,lim}）=====
+// ===== 月流量阈值告警（上报路径触发，账期重置=数值回落，状态={u,th,lim[,pending,claimedAt]}）=====
 const TRAFFIC_ALERT_STATE_KEY = 'traffic_alert_state';
 const TRAFFIC_ALERT_RESET_FACTOR = 0.5;
+const TRAFFIC_ALERT_CLAIM_TIMEOUT_MS = 2 * 60 * 1000;
 
 function parseTrafficAlertState(raw) {
   if (!raw) return null;
   try {
     const o = JSON.parse(raw);
     if (o && Number.isFinite(o.u) && o.u > 0) {
-      return { u: Math.round(o.u), th: normalizePct(o.th), lim: normalizeTrafficLimitGb(o.lim) };
+      return {
+        u: Math.round(o.u),
+        th: normalizePct(o.th),
+        lim: normalizeTrafficLimitGb(o.lim),
+        pending: Boolean(o.pending),
+        claimedAt: Number(o.claimedAt) || 0
+      };
     }
   } catch (_) {}
   return null;
@@ -838,6 +864,7 @@ export async function evaluateTrafficAlert(env, server, metrics, hooks = {}) {
     ));
     const limitBytes = limit * GB;
     const percent = (used / limitBytes) * 100;
+    const now = Date.now();
 
     const oldStr = server[TRAFFIC_ALERT_STATE_KEY] == null ? '' : String(server[TRAFFIC_ALERT_STATE_KEY]);
     const state = parseTrafficAlertState(server[TRAFFIC_ALERT_STATE_KEY]);
@@ -851,14 +878,35 @@ export async function evaluateTrafficAlert(env, server, metrics, hooks = {}) {
         if (meta && meta.changes > 0) hooks.patchCache?.(server.id, null);
         return;
       }
-      // ② 规则签名一致且未回落 → 同账期已发，抑制
-      if (state.th === effectivePct && state.lim === limit) return;
-      // ③ th/lim 变 → 重新可发，继续
+      // ② 正在发送中且租约未过期 → 抑制并发重复发送
+      if (state.pending && state.th === effectivePct && state.lim === limit && (now - state.claimedAt) < TRAFFIC_ALERT_CLAIM_TIMEOUT_MS) {
+        return;
+      }
+      // ③ 规则签名一致且未回落（非过期占位）→ 同账期已发，抑制
+      if (!state.pending && state.th === effectivePct && state.lim === limit) return;
+      // ④ th/lim 变 或 占位租约过期 → 重新可发，继续
     }
 
     if (percent < effectivePct) return; // 未达阈值
 
-    // 先发后写
+    // 先原子占位（CAS claim-before-send），避免多 isolate / 并发上报重复发送
+    const claimStr = JSON.stringify({ u: used, th: effectivePct, lim: limit, pending: true, claimedAt: now });
+    const claimResult = await env.DB.prepare(
+      `UPDATE servers SET traffic_alert_state = ? WHERE id = ? AND COALESCE(traffic_alert_state,'') = ?`
+    ).bind(claimStr, server.id, oldStr).run();
+    if (!claimResult?.meta || claimResult.meta.changes === 0) return;
+    hooks.patchCache?.(server.id, claimStr);
+
+    const releaseClaim = async () => {
+      const restoreValue = oldStr || null;
+      const releaseResult = await env.DB.prepare(
+        `UPDATE servers SET traffic_alert_state = ? WHERE id = ? AND COALESCE(traffic_alert_state,'') = ?`
+      ).bind(restoreValue, server.id, claimStr).run();
+      if (releaseResult?.meta && releaseResult.meta.changes > 0) {
+        hooks.patchCache?.(server.id, restoreValue);
+      }
+    };
+
     const serverName = server.name || server.id;
     const messages = getNotificationMessages(settings);
     const usage = messages.trafficUsed({
@@ -868,19 +916,27 @@ export async function evaluateTrafficAlert(env, server, metrics, hooks = {}) {
       threshold: effectivePct
     });
     const msg = `${serverName}  ${usage}`;
-    const err = await sendNotification(settings, msg, {
-      event: messages.events.trafficAlert,
-      emoji: '📈',
-      clients: [serverName],
-      count: 1,
-      message: msg
-    });
-    if (err) return; // 失败：不写，下次上报重试
+    let err;
+    try {
+      err = await sendNotification(settings, msg, {
+        event: messages.events.trafficAlert,
+        emoji: '📈',
+        clients: [serverName],
+        count: 1,
+        message: msg
+      });
+    } catch (sendError) {
+      err = sendError?.message || String(sendError);
+    }
+    if (err) {
+      await releaseClaim();
+      return; // 失败：释放占位，下次上报重试
+    }
 
     const newStr = JSON.stringify({ u: used, th: effectivePct, lim: limit });
     const { meta } = await env.DB.prepare(
       `UPDATE servers SET traffic_alert_state = ? WHERE id = ? AND COALESCE(traffic_alert_state,'') = ?`
-    ).bind(newStr, server.id, oldStr).run();
+    ).bind(newStr, server.id, claimStr).run();
     if (meta && meta.changes > 0) hooks.patchCache?.(server.id, newStr);
   } catch (e) {
     console.error('[traffic-alert] evaluate failed:', e);
@@ -1199,7 +1255,10 @@ export async function checkOfflineNodes(db, options = {}) {
     const servers = (await getAllServers(db)).filter(server => server.offline_notify_disabled !== '1');
     if (servers.length === 0) return;
 
-    const latestTimestampsMap = await getLatestTimestampsForAllServers(db, { servers });
+    const latestTimestampsMap = await getLatestTimestampsForAllServers(db, {
+      servers,
+      allowStaleCacheOnError: false
+    });
     if (!latestTimestampsMap) {
       // 获取失败时跳过本次检测，避免把所有服务器误判为离线
       debug('[Cron] 获取最新上报时间戳失败，跳过本次离线检测');
@@ -1235,47 +1294,74 @@ export async function checkOfflineNodes(db, options = {}) {
 
       if (isOffline && !alertState[s.id]) {
         offlineNodes.push({
+          id: s.id,
           name: s.name,
           lastReportTime
         });
-        alertState[s.id] = true;
       } else if (!isOffline && alertState[s.id]) {
         recoveredNodes.push(s);
-        delete alertState[s.id];
       }
     }
 
-    if (offlineNodes.length > 0 || recoveredNodes.length > 0) {
-      await db.prepare(
-        'INSERT INTO settings (key, value) VALUES ("alert_state", ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-      ).bind(JSON.stringify(alertState)).run();
-    }
-
     const messages = getNotificationMessages(siteSettings);
+    let stateChanged = false;
+
     if (offlineNodes.length > 0) {
       const nodeList = offlineNodes
         .map(n => `${n.name}  ${messages.lastReport(formatLastReportTime(n.lastReportTime, siteSettings))}`)
         .join('\n');
       const msg = nodeList;
-      await sendNotification(siteSettings, msg, {
-        event: messages.events.offline,
-        emoji: '❌',
-        clients: offlineNodes.map(n => n.name),
-        count: offlineNodes.length,
-        message: nodeList
-      });
+      let offlineErr;
+      try {
+        offlineErr = await sendNotification(siteSettings, msg, {
+          event: messages.events.offline,
+          emoji: '❌',
+          clients: offlineNodes.map(n => n.name),
+          count: offlineNodes.length,
+          message: nodeList
+        });
+      } catch (err) {
+        offlineErr = err?.message || String(err);
+      }
+      if (!offlineErr) {
+        for (const node of offlineNodes) {
+          alertState[node.id] = true;
+        }
+        stateChanged = true;
+      } else {
+        console.warn('[OfflineAlert] notification failed:', offlineErr);
+      }
     }
 
     if (recoveredNodes.length > 0) {
       const nodeList = recoveredNodes.map(n => n.name).join('\n');
       const msg = nodeList;
-      await sendNotification(siteSettings, msg, {
-        event: messages.events.recovered,
-        emoji: '✅',
-        clients: recoveredNodes.map(n => n.name),
-        count: recoveredNodes.length,
-        message: nodeList
-      });
+      let recoveredErr;
+      try {
+        recoveredErr = await sendNotification(siteSettings, msg, {
+          event: messages.events.recovered,
+          emoji: '✅',
+          clients: recoveredNodes.map(n => n.name),
+          count: recoveredNodes.length,
+          message: nodeList
+        });
+      } catch (err) {
+        recoveredErr = err?.message || String(err);
+      }
+      if (!recoveredErr) {
+        for (const node of recoveredNodes) {
+          delete alertState[node.id];
+        }
+        stateChanged = true;
+      } else {
+        console.warn('[OfflineAlert] recovery notification failed:', recoveredErr);
+      }
+    }
+
+    if (stateChanged) {
+      await db.prepare(
+        'INSERT INTO settings (key, value) VALUES ("alert_state", ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+      ).bind(JSON.stringify(alertState)).run();
     }
   } catch (e) {
     console.error('离线检测失败:', e);
@@ -1378,6 +1464,7 @@ export async function checkResourceAlerts(env, options = {}) {
     const now = Date.now();
     const alertNodes = [];
     const recoveredNodes = [];
+    const pendingTransitionStates = new Map();
     const validStateKeys = new Set(configuredRuleServers.map(item => item.key));
     let stateChanged = hadStoredState && parsedState.signature !== configSignature;
 
@@ -1407,14 +1494,13 @@ export async function checkResourceAlerts(env, options = {}) {
         }
 
         if (!isActiveAlert) {
-          alertNodes.push({ rule, server, alert });
-          alertState[key] = {
+          alertNodes.push({ stateKey: key, rule, server, alert });
+          pendingTransitionStates.set(key, {
             status: RESOURCE_ALERT_STATE_ACTIVE,
             alertAt: now,
             lastTriggeredAt: now,
             metrics: getStoredResourceAlertMetrics(alert)
-          };
-          stateChanged = true;
+          });
         } else {
           const lastTriggeredAt = getResourceAlertStateTimestamp(currentState, 'lastTriggeredAt');
           if (lastTriggeredAt === 0 || now - lastTriggeredAt >= ruleIntervalMs) {
@@ -1435,14 +1521,13 @@ export async function checkResourceAlerts(env, options = {}) {
             continue;
           }
 
-          recoveredNodes.push({ rule, server, metrics: evaluation?.metrics || [] });
-          alertState[key] = {
+          recoveredNodes.push({ stateKey: key, rule, server, metrics: evaluation?.metrics || [] });
+          pendingTransitionStates.set(key, {
             ...currentState,
             status: RESOURCE_ALERT_STATE_RECOVERED,
             recoveredAt: now,
             metrics: evaluation?.metrics || currentState.metrics
-          };
-          stateChanged = true;
+          });
         } else {
           const recoveredAt = getResourceAlertStateTimestamp(currentState, 'recoveredAt');
           if (recoveredAt === 0 || now - recoveredAt >= ruleIntervalMs) {
@@ -1453,16 +1538,28 @@ export async function checkResourceAlerts(env, options = {}) {
       }
     }
 
-    if (stateChanged) {
-      await saveResourceAlertState(db, configSignature, alertState, hadStoredState);
-    }
-
-    const notificationPayloads = buildResourceAlertNotificationPayloads(alertNodes, recoveredNodes, siteSettings);
-    for (const payload of notificationPayloads) {
-      const notificationError = await sendNotification(siteSettings, payload.msg, payload.context);
+    const notificationBatches = buildResourceAlertNotificationBatches(alertNodes, recoveredNodes, siteSettings);
+    for (const batch of notificationBatches) {
+      let notificationError;
+      try {
+        notificationError = await sendNotification(siteSettings, batch.msg, batch.context);
+      } catch (err) {
+        notificationError = err?.message || String(err);
+      }
       if (notificationError) {
         console.warn('[ResourceAlert] notification failed:', notificationError);
+        continue;
       }
+      for (const key of batch.stateKeys || []) {
+        if (pendingTransitionStates.has(key)) {
+          alertState[key] = pendingTransitionStates.get(key);
+          stateChanged = true;
+        }
+      }
+    }
+
+    if (stateChanged) {
+      await saveResourceAlertState(db, configSignature, alertState, hadStoredState);
     }
   } catch (e) {
     console.error('资源负载告警检测失败:', e);
